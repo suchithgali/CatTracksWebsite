@@ -7,6 +7,19 @@ OFFICIAL_GTFS_DIR = PROJECT_ROOT / "data" / "gtfs_official"
 GTFS_DIR = Path(os.environ.get("CATTRACKS_GTFS_DIR", PROJECT_ROOT / "data" / "gtfs"))
 
 
+def gtfs_time_to_seconds(value: str) -> int:
+    """Convert a GTFS time to seconds, allowing hours past midnight."""
+    hours, minutes, seconds = (int(part) for part in value.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def seconds_to_gtfs_time(value: int) -> str:
+    """Format seconds on the same service day, including hours above 23."""
+    hours, remainder = divmod(value, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
 def _read_table(filename: str) -> list[dict[str, str]]:
     with (GTFS_DIR / filename).open(newline="", encoding="utf-8") as source:
         return list(csv.DictReader(source))

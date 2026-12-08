@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import networkx as nx
 
-from src.gtfs_loader import load_gtfs
+from src.gtfs_loader import gtfs_time_to_seconds, load_gtfs, seconds_to_gtfs_time
+
 
 def normalize_stop_name(value: str) -> str:
     return " ".join(str(value).lower().replace("&", "and").split())
+
 
 def walking_time(first: dict, second: dict) -> int:
     distance = stop_distance_meters(first, second)
@@ -21,13 +23,48 @@ def stop_distance_meters(first: dict, second: dict) -> float:
     )
     return max((latitude_distance**2 + longitude_distance**2) ** 0.5, 1)
 
-def gtfs_time_to_seconds(value: str) -> int:
-    """Convert a GTFS HH:MM:SS value to seconds.
 
-    GTFS allows hours greater than 23, such as 25:15:00.
-    """
-    hours, minutes, seconds = (int(part) for part in value.split(":"))
-    return hours * 3600 + minutes * 60 + seconds
+def _restore_intermediate_stops(
+    rows: list[dict],
+    untimed_stops: set[str],
+) -> list[dict]:
+    """Fill only matching gaps in both the stop IDs and the trip sequence."""
+    if len(rows) < 2 or not untimed_stops:
+        return rows
+    completed: list[dict] = []
+    for current, following in zip(rows, rows[1:]):
+        completed.append(current)
+        start = int(current["stop_sequence"])
+        end = int(following["stop_sequence"])
+        if not 1 < end - start <= len(untimed_stops) + 1:
+            continue
+        prefix, _, suffix = current["stop_id"].rpartition("_")
+        if not prefix or suffix != str(start) or following["stop_id"] != f"{prefix}_{end}":
+            continue
+        # A stop timed on another trip may be intentionally skipped here.
+        missing = [f"{prefix}_{number}" for number in range(start + 1, end)]
+        if not untimed_stops.issuperset(missing):
+            continue
+
+        departure = gtfs_time_to_seconds(current["departure_time"])
+        arrival = gtfs_time_to_seconds(following["arrival_time"])
+        if arrival - departure < end - start:
+            continue
+        interval = (arrival - departure) / (end - start)
+        for offset, stop_id in enumerate(missing, 1):
+            timestamp = seconds_to_gtfs_time(round(departure + interval * offset))
+            completed.append(
+                {
+                    "trip_id": current["trip_id"],
+                    "stop_id": stop_id,
+                    "stop_sequence": start + offset,
+                    "arrival_time": timestamp,
+                    "departure_time": timestamp,
+                }
+            )
+    completed.append(rows[-1])
+    return completed
+
 
 def build_transit_graph(feed: dict[str, list[dict]]) -> nx.MultiDiGraph:
     """Build a directed transit graph from a GTFS feed."""
@@ -56,12 +93,12 @@ def build_transit_graph(feed: dict[str, list[dict]]) -> nx.MultiDiGraph:
     for stop_time in stop_times:
         trips_by_id.setdefault(stop_time["trip_id"], []).append(stop_time)
 
+    untimed_stops = set(stop_lookup).difference(row["stop_id"] for row in stop_times)
     for trip_id, trip_stop_times in trips_by_id.items():
-        ordered = sorted(trip_stop_times, key=lambda row: row["stop_sequence"])
+        ordered = sorted(trip_stop_times, key=lambda row: int(row["stop_sequence"]))
+        rows = _restore_intermediate_stops(ordered, untimed_stops)
         route_id = trip_routes[trip_id]
         route_name = route_lookup.get(route_id, route_id)
-
-        rows = ordered
 
         for current, following in zip(rows, rows[1:]):
             departure = gtfs_time_to_seconds(current["departure_time"])
@@ -94,7 +131,6 @@ def build_transit_graph(feed: dict[str, list[dict]]) -> nx.MultiDiGraph:
                 "weight": max(arrival - departure, 1),
             }
             graph.add_edge(current["stop_id"], following["stop_id"], **edge_data)
-            graph.add_edge(following["stop_id"], current["stop_id"], **edge_data)
 
     stops_by_name: dict[str, list[str]] = {}
     for stop_id, stop in stop_lookup.items():
