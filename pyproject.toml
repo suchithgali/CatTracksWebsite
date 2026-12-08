@@ -11,3 +11,6 @@ dependencies = [
 
 [project.scripts]
 app = "website.app:app"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
