@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 import heapq
+from itertools import count
 import math
 
 import networkx as nx
 
+from src.gtfs_loader import gtfs_time_to_seconds
 from src.road_routing import geocode_location, route_between, route_geometry
 from src.transit_graph import build_graph, normalize_stop_name
 
@@ -28,19 +30,6 @@ def _distance_meters(first: dict, second: dict) -> float:
     return max((latitude_distance**2 + longitude_distance**2) ** 0.5, 1)
 
 
-def _nearest_stop(graph: nx.MultiDiGraph, location: dict) -> str:
-    return min(
-        graph.nodes,
-        key=lambda node: _distance_meters(
-            location,
-            {
-                "latitude": graph.nodes[node]["latitude"],
-                "longitude": graph.nodes[node]["longitude"],
-            },
-        ),
-    )
-
-
 @lru_cache(maxsize=1)
 def get_graph() -> nx.MultiDiGraph:
     return build_graph()
@@ -55,18 +44,19 @@ def _stop_ids_by_name(graph: nx.MultiDiGraph, name: str) -> list[str]:
     ]
 
 
+def _edge_penalty(edge: dict) -> float:
+    distance = float(edge.get("distance_meters", 0))
+    if edge["mode"] == "transfer":
+        return TRANSFER_PENALTY_SECONDS
+    if edge["mode"] == "walk":
+        return distance * WALKING_DISTANCE_PENALTY
+    return distance * TRANSIT_DISTANCE_PENALTY
+
+
 def _routing_cost(_from: str, _to: str, edge_options: dict) -> float:
     """Balance arrival time, walking burden, distance, and transfers."""
     edge = min(edge_options.values(), key=lambda value: value["weight"])
-    distance = float(edge.get("distance_meters", 0))
-    cost = float(edge["travel_time"])
-    if edge["mode"] == "transfer":
-        cost += TRANSFER_PENALTY_SECONDS
-    elif edge["mode"] == "walk":
-        cost += distance * WALKING_DISTANCE_PENALTY
-    elif edge["mode"] == "bus":
-        cost += distance * TRANSIT_DISTANCE_PENALTY
-    return cost
+    return float(edge["travel_time"]) + _edge_penalty(edge)
 
 
 def _static_edge_cost(
@@ -95,11 +85,6 @@ def _time_to_seconds(value: str) -> int:
     return hours * 3600 + minutes * 60
 
 
-def _gtfs_time_seconds(value: str) -> int:
-    hours, minutes, seconds = (int(part) for part in value.split(":"))
-    return hours * 3600 + minutes * 60 + seconds
-
-
 def _clock_time(seconds: int) -> str:
     return f"{(seconds // 3600) % 24:02d}:{(seconds % 3600) // 60:02d}"
 
@@ -113,30 +98,31 @@ def _schedule_summary(
     current_time = departure_seconds
     wait_seconds = 0
     bus_edges = 0
-    first_wait: tuple[int, str, str] | None = None
+    first_wait: tuple[int, int, str, str] | None = None
     for current, edge in zip(path, selected_edges):
         if edge["mode"] == "bus":
             bus_edges += 1
-            bus_departure = _gtfs_time_seconds(edge["departure_time"])
+            bus_departure = gtfs_time_to_seconds(edge["departure_time"])
             if bus_departure > current_time and first_wait is None:
                 first_wait = (
                     bus_departure - current_time,
+                    bus_departure,
                     graph.nodes[current]["name"],
                     edge["route_name"],
                 )
             wait_seconds += max(bus_departure - current_time, 0)
-            current_time = _gtfs_time_seconds(edge["arrival_time"])
+            current_time = gtfs_time_to_seconds(edge["arrival_time"])
         else:
             current_time += edge["travel_time"]
 
     if first_wait:
-        seconds, stop_name, route_name = first_wait
+        seconds, bus_departure, stop_name, route_name = first_wait
         return {
             "wait_seconds": wait_seconds,
             "schedule_message": (
                 f"Wait {max(1, round(seconds / 60))} min at {stop_name} "
                 f"for {route_name}, departing at "
-                f"{_clock_time(departure_seconds + seconds)}."
+                f"{_clock_time(bus_departure)}."
             ),
         }
     if bus_edges == 0:
@@ -150,56 +136,44 @@ def _schedule_summary(
     return {"wait_seconds": wait_seconds}
 
 
-def _scheduled_edge(edge_options: dict, current_time: int) -> tuple[dict, int] | None:
-    candidates = []
-    for edge in edge_options.values():
-        if edge["mode"] != "bus":
-            candidates.append((current_time + edge["travel_time"], edge))
-            continue
-        departure = _gtfs_time_seconds(edge["departure_time"])
-        arrival = _gtfs_time_seconds(edge["arrival_time"])
-        if departure >= current_time and arrival >= departure:
-            candidates.append((arrival, edge))
-    return min(candidates, key=lambda item: item[0]) if candidates else None
-
-
 def _best_scheduled_path(
     graph: nx.MultiDiGraph,
     origins: list[str],
     destinations: list[str],
     departure_seconds: int,
 ) -> tuple[list[str], int, list[dict]]:
-    best: dict[str, tuple[int, float, list[str]]] = {}
+    # Process arrivals chronologically. A later arrival can still reduce
+    # walking and catch the same connection, including staying on the bus.
+    best_penalty: dict[str, float] = {}
+    order = count()
     queue = [
-        (departure_seconds, 0.0, origin, [origin], [])
+        (departure_seconds, 0.0, next(order), origin, [origin], [])
         for origin in origins
     ]
     while queue:
-        arrival, score, current, path, selected_edges = heapq.heappop(queue)
-        previous = best.get(current)
-        if previous and (arrival, score) >= previous[:2]:
+        arrival, penalty, _, current, path, selected_edges = heapq.heappop(queue)
+        if penalty >= best_penalty.get(current, math.inf):
             continue
-        best[current] = (arrival, score, path)
+        best_penalty[current] = penalty
         if current in destinations:
             return path, arrival, selected_edges
-        for following in graph.successors(current):
-            scheduled = _scheduled_edge(
-                graph.get_edge_data(current, following),
-                arrival,
-            )
-            if scheduled is None:
+        for _, following, edge in graph.out_edges(current, data=True):
+            next_penalty = penalty + _edge_penalty(edge)
+            if next_penalty >= best_penalty.get(following, math.inf):
                 continue
-            next_arrival, edge = scheduled
-            next_score = score + _routing_cost(
-                current,
-                following,
-                graph.get_edge_data(current, following),
-            )
+            if edge["mode"] == "bus":
+                departure = gtfs_time_to_seconds(edge["departure_time"])
+                next_arrival = gtfs_time_to_seconds(edge["arrival_time"])
+                if departure < arrival or next_arrival < departure:
+                    continue
+            else:
+                next_arrival = arrival + edge["travel_time"]
             heapq.heappush(
                 queue,
                 (
                     next_arrival,
-                    next_score,
+                    next_penalty,
+                    next(order),
                     following,
                     [*path, following],
                     [*selected_edges, edge],
@@ -256,8 +230,6 @@ def _best_path(
 def _route_for_path(
     graph: nx.MultiDiGraph,
     path: list[str],
-    from_stop: str,
-    to_stop: str,
     selected_edges: list[dict] | None = None,
 ) -> dict:
     segments = []
@@ -293,8 +265,14 @@ def _route_for_path(
         }
         if segment["from"] == segment["to"]:
             continue
-        if segments and segments[-1]["mode"] == segment["mode"] and (
-            segments[-1].get("route") == segment.get("route")
+        if (
+            segments
+            and segments[-1]["mode"] == segment["mode"]
+            and segments[-1]["route"] == segment["route"]
+            and (
+                selected_edges is None
+                or edge.get("trip_id") == selected_edges[edge_index - 1].get("trip_id")
+            )
         ):
             segments[-1]["to"] = segment["to"]
             segments[-1]["travel_time"] += segment["travel_time"]
@@ -302,7 +280,6 @@ def _route_for_path(
         else:
             segments.append(segment)
 
-    road_route = route_geometry(points)
     segments = [
         segment
         for segment in segments
@@ -310,16 +287,45 @@ def _route_for_path(
     ]
     return {
         "status": "ok",
-        "from": from_stop,
-        "to": to_stop,
         "duration_seconds": total_time,
-        "distance_meters": round(total_distance, 1),
+        "distance_meters": total_distance,
         "points": points,
+        "stops": [graph.nodes[node]["name"] for node in path],
+        "segments": segments,
+    }
+
+
+def _transit_route(
+    graph: nx.MultiDiGraph,
+    origins: list[str],
+    destinations: list[str],
+    departure_seconds: int | None,
+    max_walk_seconds: int | None,
+) -> dict:
+    if departure_seconds is None:
+        path = _best_path(graph, origins, destinations, max_walk_seconds)
+        return _route_for_path(graph, path)
+
+    path, arrival, edges = _best_scheduled_path(graph, origins, destinations, departure_seconds)
+    route = _route_for_path(graph, path, edges)
+    route["duration_seconds"] = arrival - departure_seconds
+    route.update(_schedule_summary(graph, path, edges, departure_seconds))
+    return route
+
+
+def _finish_route(route: dict, start: str, end: str, departure_time: str | None) -> dict:
+    """Request geometry once, after adding any access legs."""
+    road_route = route_geometry(route["points"])
+    if departure_time:
+        route["departure_time"] = departure_time
+    return {
+        **route,
+        "from": start,
+        "to": end,
+        "distance_meters": round(route["distance_meters"], 1),
         "geometry": road_route["geometry"],
         "geometry_source": road_route["source"],
         "directions": road_route.get("directions", []),
-        "stops": [graph.nodes[node]["name"] for node in path],
-        "segments": segments,
     }
 
 
@@ -339,31 +345,30 @@ def find_route(
     if not destinations:
         raise RouteError(f"Unknown destination stop: {to_stop}")
 
-    if departure_time:
-        departure_seconds = _time_to_seconds(departure_time)
-        path, arrival_seconds, selected_edges = _best_scheduled_path(
-            graph, origins, destinations, departure_seconds
-        )
-        route = _route_for_path(
-            graph,
-            path,
-            from_stop,
-            to_stop,
-            selected_edges,
-        )
-        route["duration_seconds"] = arrival_seconds - departure_seconds
-        route["departure_time"] = departure_time
-        route.update(
-            _schedule_summary(
-                graph,
-                path,
-                selected_edges,
-                departure_seconds,
-            )
-        )
-        return route
-    path = _best_path(graph, origins, destinations, max_walk_seconds)
-    return _route_for_path(graph, path, from_stop, to_stop)
+    departure_seconds = _time_to_seconds(departure_time) if departure_time else None
+    route = _transit_route(graph, origins, destinations, departure_seconds, max_walk_seconds)
+    return _finish_route(route, from_stop, to_stop, departure_time)
+
+
+def _access_leg(start: dict, end: dict) -> dict | None:
+    distance = _distance_meters(start, end)
+    if distance <= 1:
+        return None
+    driving = distance > ACCESS_DRIVING_THRESHOLD_METERS
+    if driving:
+        road = route_between(start, end)
+        distance = road.get("distance_meters", distance)
+        duration = road.get("duration_seconds", distance / 13.4)
+    else:
+        duration = distance / 1.4
+    return {
+        "mode": "drive" if driving else "walk",
+        "route": "Driving" if driving else "Walking",
+        "from": start["name"],
+        "to": end["name"],
+        "travel_time": max(int(duration), 1),
+        "distance_meters": distance,
+    }
 
 
 def find_custom_route(
@@ -375,146 +380,51 @@ def find_custom_route(
 ) -> dict:
     """Route from arbitrary locations through the transit network."""
     graph = graph or get_graph()
+    departure_seconds = _time_to_seconds(departure_time) if departure_time else None
     try:
-        departure = _location_for_input(graph, from_location)
-        destination = _location_for_input(graph, to_location)
+        departure, origins = _location_for_input(graph, from_location)
+        destination, destinations = _location_for_input(graph, to_location)
     except ValueError as error:
         raise RouteError(str(error)) from error
-    origin_stop = _nearest_stop(graph, departure)
-    destination_stop = _nearest_stop(graph, destination)
-    departure_seconds = _time_to_seconds(departure_time) if departure_time else None
-    access_seconds = 0
-    selected_edges = None
-    if departure_seconds is not None:
-        access_distance = _distance_meters(departure, {
-            "latitude": graph.nodes[origin_stop]["latitude"],
-            "longitude": graph.nodes[origin_stop]["longitude"],
-        })
-        access_seconds = max(
-            int(
-                access_distance
-                / (13.4 if access_distance > ACCESS_DRIVING_THRESHOLD_METERS else 1.4)
-            ),
-            1,
-        )
-        transit_path, scheduled_arrival, selected_edges = _best_scheduled_path(
-            graph,
-            [origin_stop],
-            [destination_stop],
-            departure_seconds + access_seconds,
-        )
-    else:
-        transit_path = _best_path(
-            graph,
-            [origin_stop],
-            [destination_stop],
-            max_walk_seconds,
-        )
-        scheduled_arrival = None
-    transit_route = _route_for_path(
-        graph,
-        transit_path,
-        graph.nodes[origin_stop]["name"],
-        graph.nodes[destination_stop]["name"],
-        selected_edges,
-    )
 
-    start_stop = {
-        "name": graph.nodes[origin_stop]["name"],
-        "latitude": graph.nodes[origin_stop]["latitude"],
-        "longitude": graph.nodes[origin_stop]["longitude"],
-    }
-    end_stop = {
-        "name": graph.nodes[destination_stop]["name"],
-        "latitude": graph.nodes[destination_stop]["latitude"],
-        "longitude": graph.nodes[destination_stop]["longitude"],
-    }
-    first_distance = _distance_meters(departure, start_stop)
-    last_distance = _distance_meters(end_stop, destination)
-    first_mode = "drive" if first_distance > ACCESS_DRIVING_THRESHOLD_METERS else "walk"
-    last_mode = "drive" if last_distance > ACCESS_DRIVING_THRESHOLD_METERS else "walk"
-    first_leg = route_between(departure, start_stop) if first_mode == "drive" else {}
-    last_leg = route_between(end_stop, destination) if last_mode == "drive" else {}
-    first_distance = first_leg.get("distance_meters", first_distance)
-    last_distance = last_leg.get("distance_meters", last_distance)
-    first_time = (
-        int(first_leg.get("duration_seconds", first_distance / 13.4))
-        if first_mode == "drive"
-        else max(int(first_distance / 1.4), 1)
-    )
-    last_time = (
-        int(last_leg.get("duration_seconds", last_distance / 13.4))
-        if last_mode == "drive"
-        else max(int(last_distance / 1.4), 1)
-    )
+    start_stop = graph.nodes[origins[0]]
+    end_stop = graph.nodes[destinations[0]]
+    first_leg = _access_leg(departure, start_stop)
+    last_leg = _access_leg(end_stop, destination)
+    if departure_seconds is not None and first_leg:
+        departure_seconds += first_leg["travel_time"]
 
-    segments = []
-    if first_distance > 1:
-        segments.append({
-            "mode": first_mode,
-            "route": "Driving" if first_mode == "drive" else "Walking",
-            "from": from_location,
-            "to": start_stop["name"],
-            "travel_time": first_time,
-            "distance_meters": first_distance,
-        })
-    segments.extend(transit_route["segments"])
-    if last_distance > 1:
-        segments.append({
-            "mode": last_mode,
-            "route": "Driving" if last_mode == "drive" else "Walking",
-            "from": end_stop["name"],
-            "to": to_location,
-            "travel_time": last_time,
-            "distance_meters": last_distance,
-        })
-    points = [departure, *transit_route["points"], destination]
-    road_route = route_geometry(points)
-
-    result = {
-        **transit_route,
-        "from": from_location,
-        "to": to_location,
-        "duration_seconds": transit_route["duration_seconds"] + first_time + last_time,
-        "distance_meters": round(
-            transit_route["distance_meters"] + first_distance + last_distance,
-            1,
-        ),
-        "points": points,
-        "geometry": road_route["geometry"],
-        "geometry_source": road_route["source"],
-        "directions": road_route.get("directions", []),
-        "segments": segments,
-        "access_stops": {
-            "from": start_stop["name"],
-            "to": end_stop["name"],
-        },
-    }
-    if departure_time:
-        result["departure_time"] = departure_time
-        result["duration_seconds"] = scheduled_arrival - departure_seconds
-        result.update(
-            _schedule_summary(
-                graph,
-                transit_path,
-                selected_edges or [],
-                departure_seconds + access_seconds,
-            )
-        )
-    return result
+    route = _transit_route(graph, origins, destinations, departure_seconds, max_walk_seconds)
+    if first_leg:
+        route["segments"].insert(0, first_leg)
+        route["points"].insert(0, departure)
+    if last_leg:
+        route["segments"].append(last_leg)
+        route["points"].append(destination)
+    for leg in (first_leg, last_leg):
+        if leg:
+            route["duration_seconds"] += leg["travel_time"]
+            route["distance_meters"] += leg["distance_meters"]
+    route["access_stops"] = {"from": start_stop["name"], "to": end_stop["name"]}
+    return _finish_route(route, from_location, to_location, departure_time)
 
 
-def _location_for_input(graph: nx.MultiDiGraph, location: str) -> dict:
-    """Resolve a stop name from the graph before using external geocoding."""
+def _location_for_input(graph: nx.MultiDiGraph, location: str) -> tuple[dict, list[str]]:
+    """Resolve an endpoint and all lines serving its access stop."""
     stop_ids = _stop_ids_by_name(graph, location)
     if stop_ids:
-        stop = graph.nodes[stop_ids[0]]
-        return {
-            "name": location,
-            "latitude": stop["latitude"],
-            "longitude": stop["longitude"],
-        }
-    return geocode_location(location)
+        return graph.nodes[stop_ids[0]], stop_ids
+
+    point = geocode_location(location)
+    nearest = min(graph.nodes.values(), key=lambda stop: _distance_meters(point, stop))
+    # Several lines can share one physical stop. Choosing the first line
+    # would charge a transfer before the rider even boards.
+    stop_ids = [
+        node for node in _stop_ids_by_name(graph, nearest["name"])
+        if graph.nodes[node]["latitude"] == nearest["latitude"]
+        and graph.nodes[node]["longitude"] == nearest["longitude"]
+    ]
+    return point, stop_ids
 
 
 def find_route_request(

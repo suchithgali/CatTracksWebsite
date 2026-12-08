@@ -17,7 +17,6 @@
   function MapView({ route }) {
     const target = useRef(null);
     const map = useRef(null);
-    const layer = useRef(null);
     useEffect(() => {
       map.current = L.map(target.current, { zoomControl: false }).setView([37.3612, -120.4324], 13);
       L.control.zoom({ position: "bottomright" }).addTo(map.current);
@@ -42,7 +41,6 @@
     }, []);
     useEffect(() => {
       if (!map.current || !route) return;
-      if (layer.current) layer.current.remove();
       const points = route.geometry.coordinates.map(point => [point[1], point[0]]);
       const routeLayers = [
         L.polyline(points, { color: "#075985", weight: 6, opacity: 0.9 })
@@ -93,8 +91,9 @@
         poi.bindPopup(`<strong>Step ${stepNumber} · ${role}</strong><br>${point.name}<br><small>${Number(point.latitude).toFixed(5)}, ${Number(point.longitude).toFixed(5)}</small>`);
         routeLayers.push(poi);
       });
-      layer.current = L.layerGroup(routeLayers).addTo(map.current);
+      const layer = L.layerGroup(routeLayers).addTo(map.current);
       map.current.fitBounds(L.latLngBounds(points), { padding: [28, 28] });
+      return () => layer.remove();
     }, [route]);
     return h("div", { ref: target, className: "route-map", "aria-label": "Map showing the selected route" });
   }
@@ -131,9 +130,14 @@
     const [route, setRoute] = useState(initial.route || null);
     const [status, setStatus] = useState(initial.route ? "success" : initial.message ? "error" : "idle");
     const [message, setMessage] = useState(initial.message || "");
+    const rides = route ? route.segments.filter(segment => segment.mode === "bus") : [];
     async function submit(event) {
       event.preventDefault();
-      if (!from.trim() || !to.trim()) return setMessage("Enter both a departure and destination.");
+      setRoute(null);
+      if (!from.trim() || !to.trim()) {
+        setStatus("error");
+        return setMessage("Enter both a departure and destination.");
+      }
       setStatus("loading"); setMessage("");
       try {
         const response = await fetch("/api/route", {
@@ -148,7 +152,7 @@
         if (!response.ok) throw new Error(result.message || "No route was found.");
         setRoute(result); setStatus("success");
       } catch (error) {
-        setRoute(null); setStatus("error"); setMessage(error.message);
+        setStatus("error"); setMessage(error.message);
       }
     }
     return h("div", { className: "react-planner" },
@@ -175,7 +179,7 @@
         h("div", { className: "route-panel reactive-results", "aria-live": "polite" },
           route ? h("div", null,
             h("div", { className: "result-heading" }, h("div", null, h("p", { className: "eyebrow" }, "Route found"), h("h2", null, minutes(route.duration_seconds)), route.departure_time && h("small", null, `Leaving at ${route.departure_time}`)), h("strong", { className: "distance-pill" }, miles(route.distance_meters))),
-            route.access_stops && h("p", { className: "route-access" }, `Board at ${route.access_stops.from} · Get off at ${route.access_stops.to}`),
+            route.access_stops && rides.length > 0 && h("p", { className: "route-access" }, `Board at ${rides[0].from} · Get off at ${rides[rides.length - 1].to}`),
             route.schedule_message && h("p", { className: "planner-schedule-message" }, route.schedule_message),
             h(Directions, { directions: route.directions }),
             h("ol", { className: "route-results" }, route.segments.map((segment, index) => h(Segment, { segment, index, key: `${segment.from}-${segment.to}-${index}` })))

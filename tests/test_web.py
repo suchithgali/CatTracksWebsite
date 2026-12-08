@@ -51,6 +51,26 @@ def test_route_api_returns_route():
     assert response.json["points"]
 
 
+def test_route_api_and_plan_form_use_the_same_noon_departure(monkeypatch):
+    monkeypatch.setenv("CATTRACKS_NETWORK_ONLINE", "true")
+    client = app.test_client()
+    origin = "M Circle Bus Stop"
+    destination = "University Transit Center"
+    response = client.post(
+        "/api/route",
+        json={"from": origin, "to": destination, "departure_time": "12:00"},
+    )
+    page = client.post(
+        "/plan",
+        data={"from-stops": origin, "to-stops": destination, "departure-time": "12:00"},
+    )
+
+    assert response.status_code == page.status_code == 200
+    assert response.json["duration_seconds"] == 25 * 60
+    assert response.json["segments"][0]["route"] == "FastCat 2"
+    assert response.json["schedule_message"].encode() in page.data
+
+
 def test_planner_renders_route_map_and_distance():
     response = app.test_client().post(
         "/plan",
@@ -100,5 +120,11 @@ def test_network_offline_shows_legacy_banner_and_uses_static_routes(monkeypatch)
             "departure_time": "08:00",
         },
     )
-    assert response.status_code == 400
-    assert "No route could be found" in response.json["message"]
+    assert response.status_code == 200
+    assert response.json["status"] == "ok"
+    assert any(segment["mode"] == "bus" for segment in response.json["segments"])
+    assert "departure_time" not in response.json
+    assert all(
+        segment["mode"] != "walk" or segment["travel_time"] <= 1_800
+        for segment in response.json["segments"]
+    )

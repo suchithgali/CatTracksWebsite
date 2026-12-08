@@ -70,11 +70,14 @@ the source data changes:
 .venv/bin/python -m src.gtfs_normalize
 ```
 
-Set `CATTRACKS_GTFS_DIR` to use a different feed directory. The current
-schedule-aware implementation reads trip times and service-calendar data from
-the feed, but route searches currently select from the loaded trips without
-performing a date-specific service-day filter. Results should therefore be
-treated as schedule-aware estimates rather than calendar-perfect departures.
+The bundled source import lost campus stops and mixed up timetable columns.
+The normalizer recognizes that snapshot by its stop-times checksum and rebuilds
+the nine routes from the original tables in `data/route_metadata/`. Each timed
+column represents one trip. Replacement feeds use their own stop times in
+numeric sequence order.
+
+Set `CATTRACKS_GTFS_DIR` to use a different feed directory. Searches consider
+all loaded trips across service days, so departure times are estimates.
 
 ## Route behavior
 
@@ -93,8 +96,9 @@ Content-Type: application/json
 }
 ```
 
-When `departure_time` is provided, valid bus edges use the next departure at
-or after the current time. Walking and transfer legs advance immediately.
+Bus service follows each trip's recorded direction. When `departure_time`
+is provided, the planner looks for the earliest arrival, including access
+time, waits, transfers and the final walk or drive to the destination.
 Malformed bus legs whose arrival precedes departure are ignored. If no valid
 scheduled transit path is available, the service reports the routing error
 instead of silently labeling a different edge.
